@@ -1,6 +1,28 @@
 # CHANGELOG
 
 
+## v1.1.0 (2026-01-05)
+
+### Documentation
+
+* docs: add webhook documentation and config templates
+
+  - Document post-sync webhook feature in README
+  - Add webhook env vars to reference table
+  - Update .env.example with webhook section
+  - Add webhook config to YAML template ([`e4817f7`](https://github.com/jovalle/external-dns/commit/e4817f7a5a8cd682d38643e99e16b5d5321da27f))
+
+### Features
+
+* feat(webhook): add post-sync webhook support
+
+  - Add WebhookConfig dataclass for configuration
+  - Add call_webhook function with retry logic
+  - Integrate webhook calls after sync operations
+  - Trigger on changes only (configurable)
+  - Support HTTP Basic Auth ([`87968a3`](https://github.com/jovalle/external-dns/commit/87968a3e8d62ba7297759738501d2422e52ebed8))
+
+
 ## v1.0.1 (2026-01-02)
 
 ### Bug Fixes
