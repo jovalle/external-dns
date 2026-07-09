@@ -1,6 +1,13 @@
 # CHANGELOG
 
 
+## v1.2.0 (2026-07-09)
+
+### Features
+
+* feat: add support for Technitium ([`27233d6`](https://github.com/jovalle/external-dns/commit/27233d68cc64ea48f999b4c92491d67b520a51e3))
+
+
 ## v1.1.0 (2026-01-05)
 
 ### Documentation
