@@ -1,6 +1,13 @@
 # CHANGELOG
 
 
+## v1.2.1 (2026-07-09)
+
+### Bug Fixes
+
+* fix(github): tag images and restore latest tag ([`abef138`](https://github.com/jovalle/external-dns/commit/abef13840ee3af00ca148bcf05931f9fb0d5106c))
+
+
 ## v1.2.0 (2026-07-09)
 
 ### Features
