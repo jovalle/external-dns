@@ -1,6 +1,15 @@
 # CHANGELOG
 
 
+## v1.3.0 (2026-07-10)
+
+### Features
+
+* feat: add SSH tunnel support for local and direct dev ([`6351ac7`](https://github.com/jovalle/external-dns/commit/6351ac790237b330893e0c7022da8c012f922474))
+
+* feat: add Goku provider ([`d920842`](https://github.com/jovalle/external-dns/commit/d920842fe93a5fae8eae7b974402e0a0babe3b5b))
+
+
 ## v1.2.1 (2026-07-09)
 
 ### Bug Fixes
