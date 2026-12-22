@@ -1,6 +1,13 @@
 # CHANGELOG
 
 
+## v1.4.0 (2026-12-22)
+
+### Features
+
+* feat: guard DNS deletions against incomplete route discovery ([`8d443da`](https://github.com/jovalle/external-dns/commit/8d443da8808bb62cd83dd593eaa9ec290a1a1fb3))
+
+
 ## v1.3.0 (2026-07-10)
 
 ### Features
