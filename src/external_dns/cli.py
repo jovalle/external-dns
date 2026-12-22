@@ -125,6 +125,8 @@ import requests
 import yaml
 from requests.auth import HTTPBasicAuth
 
+from external_dns.deletion import Decision, Limits, evaluate
+
 T = TypeVar("T")
 
 
@@ -2157,6 +2159,9 @@ class StateStore:
 # =============================================================================
 
 
+DEFAULT_LIMITS = Limits()
+
+
 class ExternalDNSSyncer:
     def __init__(
         self,
@@ -2170,6 +2175,8 @@ class ExternalDNSSyncer:
         static_rewrites: Dict[str, str],
         exclude_patterns: List[re.Pattern],
         takeover_existing_records: bool = False,
+        deletion_limits: Limits = DEFAULT_LIMITS,
+        approval: str = "",
     ):
         if record_targets is not None:
             providers = list(record_targets)
@@ -2194,6 +2201,9 @@ class ExternalDNSSyncer:
         self.static_rewrites = static_rewrites
         self.exclude_patterns = exclude_patterns
         self.takeover_existing_records = takeover_existing_records
+        self.deletion_limits = deletion_limits
+        self.approval = approval
+        self.approval_used = False
         self._startup_cleanup_done = False
 
     def _route_source_state(self, route: ProxyRoute, seen_at: int) -> Dict[str, Any]:
@@ -2244,6 +2254,8 @@ class ExternalDNSSyncer:
         configured_order = [i.name for i in instances]
         target_label = self._target_log_label(provider)
         for record_name, record_candidates in sorted(candidates.items()):
+            if record_name in protected_records:
+                continue
             distinct_answers = sorted({answer for _, answer, _ in record_candidates if answer})
             if not distinct_answers:
                 continue
@@ -2450,77 +2462,6 @@ class ExternalDNSSyncer:
             if not managed[domain]:
                 del managed[domain]
 
-    def _sync_static_rewrites_for_provider(
-        self, state: Dict[str, Any], provider: RecordTarget
-    ) -> int:
-        """Sync static rewrites and return the number of changes made."""
-        if not self.static_rewrites:
-            return 0
-
-        desired_static = {
-            record.key: record.value
-            for domain, answer in self.static_rewrites.items()
-            if (record := provider.desired_static_record(domain, answer)) is not None
-        }
-        if not desired_static:
-            return 0
-
-        changes = 0
-        try:
-            current_records = {r.key: r.value for r in provider.get_records()}
-        except Exception as e:
-            self._log_target_read_failure(provider, "static rewrite reconciliation", e)
-            return 0
-
-        for domain, answer in desired_static.items():
-            if domain in current_records:
-                current_answer = current_records[domain]
-                if current_answer == answer:
-                    # Record already exists with correct answer - mark as managed
-                    self._mark_record_managed(state, domain, answer, provider)
-                elif self._is_record_managed(state, domain, current_answer, provider):
-                    # Record is managed by us with wrong answer - update it
-                    logger.info(
-                        f"[{self._target_log_label(provider)}] Updating static rewrite "
-                        f"{domain}: {current_answer} -> {answer}"
-                    )
-                    if provider.update_record(domain, current_answer, answer):
-                        self._unmark_record_managed(state, domain, current_answer, provider)
-                        self._mark_record_managed(state, domain, answer, provider)
-                        changes += 1
-                elif self.takeover_existing_records:
-                    logger.info(
-                        f"[{self._target_log_label(provider)}] Taking ownership of static "
-                        f"rewrite {domain}: {current_answer} -> {answer}"
-                    )
-                    if provider.update_record(domain, current_answer, answer):
-                        self._mark_record_managed(state, domain, answer, provider)
-                        changes += 1
-                else:
-                    # Pre-existing record not managed by us - warn and skip
-                    logger.warning(
-                        f"[{self._target_log_label(provider)}] Static rewrite "
-                        f"{domain} -> {answer} conflicts with pre-existing "
-                        f"record {domain} -> {current_answer} (not managed by external-dns, skipping)"
-                    )
-            else:
-                logger.info(
-                    f"[{self._target_log_label(provider)}] Adding static rewrite "
-                    f"{domain} -> {answer}"
-                )
-                if provider.add_record(domain, answer):
-                    self._mark_record_managed(state, domain, answer, provider)
-                    changes += 1
-
-        return changes
-
-    def _sync_static_rewrites(self, state: Dict[str, Any]) -> int:
-        """Sync static rewrites across targets that support DNS records."""
-        changes = 0
-        for provider in self.record_targets:
-            changes += self._sync_static_rewrites_for_provider(state, provider)
-        return changes
-
     def _cleanup_removed_instances(
         self, state: Dict[str, Any], instances: List[ProxyInstance]
     ) -> int:
@@ -2561,55 +2502,115 @@ class ExternalDNSSyncer:
 
         return 0
 
+    def _plan_deletions(
+        self,
+        provider: RecordTarget,
+        state: dict,
+        desired: dict[str, str],
+        records: dict[str, list[str]],
+        healthy: bool,
+        *,
+        preview: bool = False,
+    ) -> Decision | None:
+        if not provider.applies_domain_exclusions:
+            return None
+        target = self._target_state_key(provider)
+        ledger = state.setdefault("deletion_guard", {}).setdefault(target, {})
+        owned = {
+            (k, v)
+            for k, answers in records.items()
+            for v in answers
+            if self._is_record_managed(state, k, v, provider)
+        }
+        missing = {(k, v) for k, v in owned if k not in desired}
+        replacements = {
+            (k, v)
+            for k, answers in records.items()
+            if k in desired and answers != [desired[k]]
+            for v in answers
+            if (k, v) in owned or self.takeover_existing_records
+        }
+        plan = evaluate(
+            ledger,
+            target=target,
+            missing=missing,
+            replacements=replacements,
+            desired=desired,
+            owned=len(owned | replacements),
+            healthy=healthy,
+            limits=self.deletion_limits,
+            now=int(time.time()),
+            approval=self.approval,
+        )
+        metrics = ledger["metrics"]
+        label = self._target_log_label(provider)
+        if preview:
+            logger.info(
+                "[%s] Deletion review: reason=%s eligible=%d candidates=%d fingerprint=%s",
+                label,
+                plan.reason or "ok",
+                len(plan.allowed),
+                metrics["candidates"],
+                plan.fingerprint,
+            )
+        elif plan.reason:
+            logger.error(
+                "dns_deletion_blocked target=%s reason=%s candidates=%d managed=%d",
+                label,
+                plan.reason,
+                metrics["candidates"],
+                metrics["managed"],
+            )
+        elif missing:
+            logger.info(
+                "dns_deletion_review target=%s pending=%d eligible=%d",
+                label,
+                len(missing),
+                len(plan.allowed & missing),
+            )
+        if not preview and self.approval == plan.fingerprint and not plan.reason and plan.allowed:
+            self.approval_used = True
+        return plan
+
     def _reconcile_record_target(
         self,
         provider: RecordTarget,
-        state: Dict[str, Any],
-        desired: Dict[str, str],
-        domains_to_delete_from_state: List[str],
-        protected_records: Optional[Set[str]] = None,
+        state: dict,
+        desired: dict[str, str],
+        protected: set[str],
+        healthy: bool,
     ) -> int:
-        """Reconcile desired records against one target's current records."""
+        """Plan all potentially destructive actions before writing to this target."""
         provider_key = self._target_log_label(provider)
-        protected = protected_records or set()
         changes = 0
         try:
             all_records = provider.get_records()
         except Exception as e:
+            ledger = state.get("deletion_guard", {}).get(self._target_state_key(provider))
+            if ledger is not None:
+                ledger["pending"] = {}
             self._log_target_read_failure(provider, "record reconciliation", e)
             return 0
 
-        # Build a mapping of domain -> list of answers (to detect duplicates)
         records_by_key: Dict[str, List[str]] = {}
         for r in all_records:
             records_by_key.setdefault(r.key, []).append(r.value)
+        plan = self._plan_deletions(provider, state, desired, records_by_key, healthy)
+        target = self._target_state_key(provider)
 
-        # Clean up existing DNS records that match exclusion patterns (only managed records)
-        if self.exclude_patterns and provider.applies_domain_exclusions:
-            for domain, answers in list(records_by_key.items()):
-                # Skip static rewrites
-                if domain in protected:
-                    continue
-                if _is_domain_excluded(domain, self.exclude_patterns):
-                    deleted_any = False
-                    for answer in answers:
-                        if self._is_record_managed(state, domain, answer, provider):
-                            logger.info(
-                                f"[{provider_key}] Removing excluded domain from DNS: "
-                                f"{domain} -> {answer}"
-                            )
-                            if provider.delete_record(domain, answer):
-                                self._unmark_record_managed(state, domain, answer, provider)
-                                changes += 1
-                                deleted_any = True
-                        else:
-                            logger.debug(
-                                f"[{provider_key}] Skipping pre-existing excluded record: "
-                                f"{domain} -> {answer}"
-                            )
-                    # Remove from records_by_key so we don't process it later
-                    if deleted_any:
-                        del records_by_key[domain]
+        def removed() -> None:
+            if plan is not None:
+                state["deletion_guard"][target]["deleted"].append(int(time.time()))
+
+        def delete(key: str, value: str) -> bool:
+            if plan is not None and (key, value) not in plan.allowed:
+                return False
+            if not provider.delete_record(key, value):
+                return False
+            removed()
+            if plan is not None:
+                state["deletion_guard"][target]["pending"].pop(json.dumps([key, value]), None)
+            return True
 
         # Apply creates/updates, handling duplicates (respecting managed records).
         for domain, answer in sorted(desired.items()):
@@ -2627,6 +2628,21 @@ class ExternalDNSSyncer:
                 # Exactly one record with correct answer - adopt it as managed
                 self._mark_record_managed(state, domain, answer, provider)
             else:
+                # Never partially replace a blocked record or re-add after a skipped delete.
+                if plan is not None and plan.reason:
+                    continue
+                if domain in protected and len(existing_answers) == 1:
+                    old = existing_answers[0]
+                    if (
+                        self._is_record_managed(state, domain, old, provider)
+                        or self.takeover_existing_records
+                    ):
+                        if provider.update_record(domain, old, answer):
+                            removed()
+                            self._unmark_record_managed(state, domain, old, provider)
+                            self._mark_record_managed(state, domain, answer, provider)
+                            changes += 1
+                    continue
                 # Either wrong answer(s) or duplicates exist
                 # Check which records we can manage
                 managed_answers = [
@@ -2649,7 +2665,7 @@ class ExternalDNSSyncer:
                         )
                         removed_all = True
                         for old_answer in existing_answers:
-                            if provider.delete_record(domain, old_answer):
+                            if delete(domain, old_answer):
                                 self._unmark_record_managed(state, domain, old_answer, provider)
                                 changes += 1
                             else:
@@ -2670,7 +2686,7 @@ class ExternalDNSSyncer:
                                     f"[{provider_key}] Removing managed duplicate "
                                     f"{domain} -> {old_answer}"
                                 )
-                                if provider.delete_record(domain, old_answer):
+                                if delete(domain, old_answer):
                                     self._unmark_record_managed(state, domain, old_answer, provider)
                                     changes += 1
                     else:
@@ -2687,7 +2703,7 @@ class ExternalDNSSyncer:
                                 f"[{provider_key}] Removing obsolete managed record "
                                 f"{domain} -> {old_answer}"
                             )
-                            if provider.delete_record(domain, old_answer):
+                            if delete(domain, old_answer):
                                 self._unmark_record_managed(state, domain, old_answer, provider)
                                 changes += 1
                 else:
@@ -2697,47 +2713,23 @@ class ExternalDNSSyncer:
                             f"[{provider_key}] Found {len(existing_answers)} duplicate records "
                             f"for {domain}, consolidating"
                         )
-                    # Delete all existing managed entries
                     for old_answer in existing_answers:
-                        if provider.delete_record(domain, old_answer):
+                        if delete(domain, old_answer):
                             self._unmark_record_managed(state, domain, old_answer, provider)
                             changes += 1
-                    # Re-add the single correct record
                     if provider.add_record(domain, answer):
                         self._mark_record_managed(state, domain, answer, provider)
                         changes += 1
 
-        # Any owned record absent from this target's desired state is stale. Source
-        # failures retain their last-known state, so this remains safe during outages
-        # and also works when a target key is not a DNS hostname (for example golinks).
-        delete_candidates = set(domains_to_delete_from_state)
-        delete_candidates.update(
-            domain
-            for domain, answers in records_by_key.items()
-            if domain not in desired
-            and domain not in protected
-            and any(self._is_record_managed(state, domain, answer, provider) for answer in answers)
-        )
-
-        for domain in sorted(delete_candidates):
-            # Static rewrites are intentionally not auto-removed.
-            if domain in protected:
-                continue
-
-            # Delete only managed records for this domain
-            for old_answer in records_by_key.get(domain, []):
-                if self._is_record_managed(state, domain, old_answer, provider):
-                    logger.info(
-                        f"[{provider_key}] Removing {provider.record_kind.lower()} "
-                        f"{domain} -> {old_answer}"
-                    )
-                    if provider.delete_record(domain, old_answer):
-                        self._unmark_record_managed(state, domain, old_answer, provider)
-                        changes += 1
-                else:
-                    logger.debug(
-                        f"[{provider_key}] Preserving pre-existing record {domain} -> {old_answer}"
-                    )
+        # Exclusions and removed sources use exactly the same guard as vanished routes.
+        for domain in sorted(records_by_key.keys() - desired.keys() - protected):
+            for old_answer in records_by_key[domain]:
+                if not self._is_record_managed(state, domain, old_answer, provider):
+                    continue
+                if delete(domain, old_answer):
+                    self._unmark_record_managed(state, domain, old_answer, provider)
+                    changes += 1
+                    logger.info("[%s] Removed managed record %s", provider_key, domain)
 
         return changes
 
@@ -2755,6 +2747,7 @@ class ExternalDNSSyncer:
 
         instances = self.proxy_provider.get_instances()
         desired_state: Dict[str, Any] = {"domains": {}}
+        healthy = bool(instances)
 
         for instance in instances:
             try:
@@ -2764,6 +2757,7 @@ class ExternalDNSSyncer:
                 json.JSONDecodeError,
                 RouteSourceReadError,
             ) as e:
+                healthy = False
                 self._log_source_read_failure(instance, e, preserving_state=False)
                 continue
 
@@ -2795,6 +2789,7 @@ class ExternalDNSSyncer:
             if public_external_count:
                 stats_parts.append(f"{public_external_count} public external")
             stats_msg = f" ({', '.join(stats_parts)})" if stats_parts else ""
+            healthy = healthy and included_count > 0
             logger.info(f"Source '{instance.name}': {included_count} routes{stats_msg}")
 
         success = True
@@ -2815,6 +2810,9 @@ class ExternalDNSSyncer:
             for record in all_records:
                 records_by_key.setdefault(record.key, []).append(record.value)
 
+            plan = self._plan_deletions(
+                provider, state, desired, records_by_key, healthy, preview=True
+            )
             create_count = 0
             ok_count = 0
             update_count = 0
@@ -2834,6 +2832,9 @@ class ExternalDNSSyncer:
                     logger.info(f"[{provider_key}]   OK       {domain} -> {answer}")
                     continue
 
+                if plan is not None and plan.reason:
+                    logger.info("[%s]   HOLD     %s", provider_key, domain)
+                    continue
                 if answer in existing_answers:
                     ok_count += 1
                     logger.info(
@@ -2868,14 +2869,13 @@ class ExternalDNSSyncer:
             for domain, existing_answers in sorted(records_by_key.items()):
                 if domain in desired or domain in protected_records:
                     continue
-                if provider.applies_domain_exclusions and _is_domain_excluded(
-                    domain, self.exclude_patterns
-                ):
-                    continue
                 for existing in existing_answers:
                     if self._is_record_managed(state, domain, existing, provider):
-                        delete_count += 1
-                        logger.info(f"[{provider_key}]   DELETE   {domain} -> {existing}")
+                        if plan is not None and (domain, existing) not in plan.allowed:
+                            logger.info("[%s]   HOLD     %s", provider_key, domain)
+                        else:
+                            delete_count += 1
+                            logger.info("[%s]   DELETE   %s", provider_key, domain)
 
             logger.info(
                 f"[{provider_key}] Summary: {ok_count} ok, {create_count} create, "
@@ -2906,9 +2906,6 @@ class ExternalDNSSyncer:
         if not self._startup_cleanup_done:
             changes_made += self._cleanup_removed_instances(state, instances)
             self._startup_cleanup_done = True
-
-        # Ensure static rewrites first.
-        changes_made += self._sync_static_rewrites(state)
 
         instance_success: Dict[str, bool] = {}
         instance_seen_domains: Dict[str, Set[str]] = {}
@@ -3008,8 +3005,8 @@ class ExternalDNSSyncer:
                 provider,
                 state,
                 desired,
-                domains_to_delete_from_state,
                 protected_records,
+                bool(instances) and all(instance_seen_domains.values()),
             )
 
         for domain in sorted(domains_to_delete_from_state):
@@ -3185,6 +3182,10 @@ def main():
     # Load settings from config file (env vars override)
     settings = load_settings_from_yaml(CONFIG_PATH)
 
+    limits = Limits.from_env()
+    approval = os.getenv("EXTERNAL_DNS_APPROVE_DELETIONS", "").strip()
+    if approval and (settings.sync_mode != "once" or not re.fullmatch("[0-9a-f]{64}", approval)):
+        sys.exit("Deletion approval requires SYNC_MODE=once and an exact plan fingerprint")
     # Reconfigure logging with settings from config
     logging.getLogger().setLevel(getattr(logging, settings.log_level, logging.INFO))
 
@@ -3292,6 +3293,8 @@ def main():
         static_rewrites=static_rewrites,
         exclude_patterns=exclude_patterns,
         takeover_existing_records=settings.takeover_existing_records,
+        deletion_limits=limits,
+        approval=approval,
     )
 
     if "--render-plan" in sys.argv:
@@ -3333,6 +3336,8 @@ def main():
     try:
         if settings.sync_mode == "once":
             run_sync_with_webhook()
+            if approval and not syncer.approval_used:
+                sys.exit("No eligible batch matched this approval. Recheck --render-plan.")
             return
 
         if settings.sync_mode != "watch":

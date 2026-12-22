@@ -460,10 +460,46 @@ When multiple reverse proxy instances serve the same hostname:
 
 ### Safe Deletion
 
-Records are only deleted when:
+The DNS controller checks the entire removal batch for each target before writing records.
+It can add newly discovered names while removals are on hold. Each source must return at
+least one eligible hostname. An empty or failed poll blocks destructive DNS changes and
+resets pending timers. GoLink aliases retain their own conflict and cleanup behavior.
 
-- The hostname is confirmed absent from a successfully polled instance
-- If an instance is unreachable, its records are preserved until the next successful poll
+| Environment variable | Default | Purpose |
+| --- | ---: | --- |
+| `EXTERNAL_DNS_MAX_DELETIONS` | 3 | Maximum automatic removals in the rolling window |
+| `EXTERNAL_DNS_MAX_DELETE_PERCENT` | 20 | Maximum percentage of managed answers removed in the window |
+| `EXTERNAL_DNS_DELETE_GRACE_SECONDS` | 600 | How long an answer must stay absent before removal |
+| `EXTERNAL_DNS_DELETE_WINDOW_SECONDS` | 3600 | How long successful removals count against the limits |
+
+Exceeding either limit holds the entire batch. Answer replacements count against both
+limits and may proceed immediately when within budget. Missing routes, excluded domains
+and retired sources must pass the grace period. Reappearing answers leave the pending list.
+Persist the state file across deployments to retain ownership, timers and recent removals.
+
+A `dns_deletion_blocked` error includes the target label, reason and counts. Per-target
+`deletion_guard` entries in the state file include the latest metrics. A blocked batch
+leaves the controller running so it can recover on the next successful poll.
+
+#### Review an Intentional Removal
+
+1. Run `external-dns --render-plan` with the same state, configuration and environment as
+   the running controller. This reads discovery and target records without writing either.
+2. Review the held answers and the target's fingerprint. Investigate unexpected or empty
+   discovery before considering an override.
+3. For a reviewed bulk retirement, pause the normal writer and run a single process with
+   `SYNC_MODE=once` and `EXTERNAL_DNS_APPROVE_DELETIONS` set to that exact fingerprint.
+   An empty source still blocks deletion. A changed target, desired mapping or removal
+   batch invalidates the approval. Never put an approval in the watch service.
+4. Confirm the results with another preview, then resume the normal writer without
+   the approval variable.
+
+#### Build the Guarded Image
+
+Run `sh docker/guard/build.sh` from this repository with the intended Docker context.
+The script builds locally from the pinned release base and prints the image tag.
+Only Python package sources and the Dockerfile enter the build context. The tag derives
+from their contents. Build on each destination daemon before using a local-only tag.
 
 ## <img src="https://fonts.gstatic.com/s/e/notoemoji/latest/1f31f/512.gif" width="32" height="32" alt="glowing star"> Adding New Providers
 

@@ -21,6 +21,11 @@ from external_dns.cli import (
     StateStore,
     _apply_runtime_config_to_syncer,
 )
+from external_dns.deletion import Limits
+
+# Small fixtures exercise ownership and updates on one poll. Keep a second
+# route present during removals because empty discovery must never delete.
+IMMEDIATE = Limits(percent=100, grace=0)
 
 # =============================================================================
 # Mock DNS Provider
@@ -202,6 +207,7 @@ def create_test_syncer(
     state_store = StateStore(str(tmp_path / "state.json"))
 
     syncer = ExternalDNSSyncer(
+        deletion_limits=IMMEDIATE,
         dns_provider=dns_provider,
         proxy_provider=proxy_provider,
         state_store=state_store,
@@ -230,6 +236,7 @@ def create_test_syncer_with_dns_providers(
         failing_instances=failing_instances,
     )
     syncer = ExternalDNSSyncer(
+        deletion_limits=IMMEDIATE,
         dns_providers=dns_providers,
         proxy_provider=proxy_provider,
         state_store=StateStore(str(tmp_path / "state.json")),
@@ -314,7 +321,7 @@ def test_sync_removes_record_when_route_removed(tmp_path: Path) -> None:
     """Route disappearing should result in DNS record deletion."""
     initial_records = [DNSRecord("app.example.com", "10.0.0.1")]
     instances = [make_instance("core")]
-    routes: Dict[str, List[ProxyRoute]] = {"core": []}  # No routes now
+    routes: Dict[str, List[ProxyRoute]] = {"core": [make_route("keep.example.com")]}
 
     syncer, dns, _ = create_test_syncer(
         tmp_path,
@@ -450,7 +457,7 @@ def test_sync_removes_orphaned_records_when_instance_removed(tmp_path: Path) -> 
     initial_records = [DNSRecord("app.example.com", "10.0.0.1")]
     # Only one instance now, but state has record from old instance
     instances = [make_instance("edge", "10.0.0.2")]
-    routes: Dict[str, List[ProxyRoute]] = {"edge": []}
+    routes: Dict[str, List[ProxyRoute]] = {"edge": [make_route("keep.example.com")]}
 
     # Pre-populate state with domain owned by removed instance "core" (including managed_records)
     state_store = StateStore(str(tmp_path / "state.json"))
@@ -564,7 +571,7 @@ def test_sync_removes_existing_excluded_domain_records(tmp_path: Path) -> None:
     """Newly excluded domain should have its managed DNS record deleted."""
     initial_records = [DNSRecord("auth.example.com", "10.0.0.1")]
     instances = [make_instance("core")]
-    routes: Dict[str, List[ProxyRoute]] = {"core": []}
+    routes: Dict[str, List[ProxyRoute]] = {"core": [make_route("keep.example.com")]}
     patterns = [re.compile(r"^auth\.example\.com$")]
 
     syncer, dns, _ = create_test_syncer(
@@ -712,7 +719,7 @@ def test_sync_updates_static_rewrite_with_wrong_ip(tmp_path: Path) -> None:
     """Static rewrite with different IP should be updated (if managed)."""
     initial_records = [DNSRecord("static.example.com", "10.0.0.1")]
     instances = [make_instance("core")]
-    routes: Dict[str, List[ProxyRoute]] = {"core": []}
+    routes: Dict[str, List[ProxyRoute]] = {"core": [make_route("keep.example.com")]}
     static_rewrites = {"static.example.com": "10.0.0.99"}
 
     syncer, dns, _ = create_test_syncer(
@@ -830,6 +837,7 @@ def test_sync_handles_duplicate_dns_records(tmp_path: Path) -> None:
     )
 
     syncer = ExternalDNSSyncer(
+        deletion_limits=IMMEDIATE,
         dns_provider=dns_provider,
         proxy_provider=proxy_provider,
         state_store=state_store,
@@ -956,6 +964,7 @@ def test_sync_updates_each_dns_provider_from_its_own_records(tmp_path: Path) -> 
     )
     proxy_provider = MockProxyProvider(instances=instances, routes_by_instance=routes)
     syncer = ExternalDNSSyncer(
+        deletion_limits=IMMEDIATE,
         dns_providers=[primary, secondary],
         proxy_provider=proxy_provider,
         state_store=state_store,
@@ -1380,7 +1389,7 @@ def test_sync_adopts_preexisting_record_with_matching_answer(tmp_path: Path) -> 
         tmp_path,
         dns_records=[DNSRecord("app.example.com", "10.0.0.1")],
         proxy_instances=[make_instance("core", target_ip="10.0.0.1")],
-        proxy_routes={"core": []},  # Domain removed
+        proxy_routes={"core": [make_route("keep.example.com")]},  # Domain removed
     )
 
     syncer2.sync_once()
@@ -1413,7 +1422,7 @@ def test_sync_managed_records_tracked_across_syncs(tmp_path: Path) -> None:
         tmp_path,
         dns_records=[DNSRecord("app.example.com", "10.0.0.1")],
         proxy_instances=[make_instance("core")],
-        proxy_routes={"core": []},  # No routes
+        proxy_routes={"core": [make_route("keep.example.com")]},
     )
 
     syncer2.sync_once()
@@ -1448,9 +1457,10 @@ def test_sync_managed_records_are_provider_scoped(tmp_path: Path) -> None:
     )
     proxy_provider = MockProxyProvider(
         instances=[make_instance("core")],
-        routes_by_instance={"core": []},
+        routes_by_instance={"core": [make_route("keep.example.com")]},
     )
     syncer = ExternalDNSSyncer(
+        deletion_limits=IMMEDIATE,
         dns_providers=[primary, secondary],
         proxy_provider=proxy_provider,
         state_store=state_store,
@@ -1469,7 +1479,7 @@ def test_sync_reads_legacy_managed_records_without_provider_state(tmp_path: Path
     """Legacy managed_records state remains eligible for cleanup before migration."""
     initial_records = [DNSRecord("app.example.com", "10.0.0.1")]
     instances = [make_instance("core")]
-    routes: Dict[str, List[ProxyRoute]] = {"core": []}
+    routes: Dict[str, List[ProxyRoute]] = {"core": [make_route("keep.example.com")]}
     StateStore(str(tmp_path / "state.json")).save(
         {
             "version": 1,
@@ -1526,6 +1536,7 @@ def test_sync_migrates_all_legacy_managed_records_before_reconciliation(
     dns = MockDNSProvider(initial_records=initial_records)
     proxy_provider = MockProxyProvider(instances=instances, routes_by_instance=routes)
     syncer = ExternalDNSSyncer(
+        deletion_limits=IMMEDIATE,
         dns_provider=dns,
         proxy_provider=proxy_provider,
         state_store=state_store,
@@ -1555,7 +1566,7 @@ def test_sync_merges_legacy_records_into_partial_provider_state(tmp_path: Path) 
         DNSRecord("api.example.com", "10.0.0.2"),
     ]
     instances = [make_instance("core")]
-    routes: Dict[str, List[ProxyRoute]] = {"core": []}
+    routes: Dict[str, List[ProxyRoute]] = {"core": [make_route("keep.example.com")]}
     state_store = StateStore(str(tmp_path / "state.json"))
     state_store.save(
         {
@@ -1577,6 +1588,7 @@ def test_sync_merges_legacy_records_into_partial_provider_state(tmp_path: Path) 
     dns = MockDNSProvider(initial_records=initial_records)
     proxy_provider = MockProxyProvider(instances=instances, routes_by_instance=routes)
     syncer = ExternalDNSSyncer(
+        deletion_limits=IMMEDIATE,
         dns_provider=dns,
         proxy_provider=proxy_provider,
         state_store=state_store,
@@ -1606,6 +1618,7 @@ def test_reload_runtime_config_resets_removed_source_cleanup(tmp_path: Path) -> 
     )
     dns = MockDNSProvider(initial_records=initial_records)
     syncer = ExternalDNSSyncer(
+        deletion_limits=IMMEDIATE,
         dns_provider=dns,
         proxy_provider=MockProxyProvider(
             instances=[make_instance("core")],
@@ -1616,14 +1629,17 @@ def test_reload_runtime_config_resets_removed_source_cleanup(tmp_path: Path) -> 
         exclude_patterns=[],
     )
     syncer._startup_cleanup_done = True
-    reloaded_proxy = MockProxyProvider(instances=[], routes_by_instance={})
+    reloaded_proxy = MockProxyProvider(
+        instances=[make_instance("other")],
+        routes_by_instance={"other": [make_route("keep.example.com")]},
+    )
 
     _apply_runtime_config_to_syncer(
         syncer,
         dns_providers=[dns],
         proxy_provider=reloaded_proxy,
         settings=RuntimeSettings(),
-        instances=[],
+        instances=reloaded_proxy.get_instances(),
     )
     syncer.sync_once()
 
@@ -1645,6 +1661,7 @@ def test_reload_runtime_config_updates_static_rewrites_and_exclusions(tmp_path: 
     )
     dns = MockDNSProvider([DNSRecord("blocked.example.com", "10.0.0.1")])
     syncer = ExternalDNSSyncer(
+        deletion_limits=IMMEDIATE,
         dns_provider=dns,
         proxy_provider=MockProxyProvider(instances=[], routes_by_instance={}),
         state_store=state_store,
@@ -1662,7 +1679,8 @@ def test_reload_runtime_config_updates_static_rewrites_and_exclusions(tmp_path: 
         syncer,
         dns_providers=[dns],
         proxy_provider=MockProxyProvider(
-            instances=reloaded_instances, routes_by_instance={"core": []}
+            instances=reloaded_instances,
+            routes_by_instance={"core": [make_route("keep.example.com")]},
         ),
         settings=settings,
         instances=reloaded_instances,
@@ -1838,6 +1856,7 @@ def test_sync_goku_duplicate_alias_conflict_is_skipped_and_managed_alias_removed
     }
     proxy = MockProxyProvider(instances=instances, routes_by_instance=routes)
     syncer = ExternalDNSSyncer(
+        deletion_limits=IMMEDIATE,
         dns_providers=[goku],
         proxy_provider=proxy,
         state_store=state_store,
@@ -1868,8 +1887,12 @@ def test_sync_removes_owned_record_absent_from_desired_state(tmp_path: Path) -> 
         }
     )
     syncer = ExternalDNSSyncer(
+        deletion_limits=IMMEDIATE,
         dns_providers=[target],
-        proxy_provider=MockProxyProvider(instances=[], routes_by_instance={}),
+        proxy_provider=MockProxyProvider(
+            instances=[make_instance("core")],
+            routes_by_instance={"core": [make_route("keep.example.com")]},
+        ),
         state_store=state_store,
         static_rewrites={},
         exclude_patterns=[],
