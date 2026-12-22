@@ -1,3 +1,4 @@
+default_install_hook_types: [pre-commit, commit-msg]
 repos:
   - repo: https://github.com/astral-sh/ruff-pre-commit
     rev: v0.14.10
@@ -15,6 +16,11 @@ repos:
 
   - repo: local
     hooks:
+      - id: attribution
+        name: Reject co-author trailers and generator credits
+        language: pygrep
+        entry: '(?i)^\s*(?:co-authored-by\s*:|(?:🤖\s*)?generated (?:with|by)\s)'
+        stages: [commit-msg]
       - id: conventional-commits
         name: conventional commits (commitizen)
         entry: cz check --commit-msg-file
